@@ -1,13 +1,18 @@
 package fetcher
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -206,4 +211,311 @@ func TestRedirectAllowOption(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestFetcherBlocksIPv6AndMappedRanges checks that IPv6 loopback, unique-local,
+// link-local and IPv4-mapped IPv6 targets are refused by the address policy,
+// by the dialer hook before any TCP connect, and by the URL policy for literals.
+func TestFetcherBlocksIPv6AndMappedRanges(t *testing.T) {
+	targets := []string{
+		"::1", "fe80::1", "fd00::1", "fc00::1",
+		"::ffff:127.0.0.1", "::ffff:169.254.169.254", "::ffff:10.0.0.1",
+	}
+	for _, target := range targets {
+		t.Run(target, func(t *testing.T) {
+			addr := netip.MustParseAddr(target)
+			if IsPublic(addr) || IsPublic(addr.Unmap()) {
+				t.Fatalf("IsPublic(%s) = true, want blocked", target)
+			}
+
+			// The test pin makes the dialer target the blocked address while
+			// the request URL keeps a host name, exercising the same Control
+			// hook as production. When the address is bindable locally, count
+			// TCP accepts to show no connection is ever established.
+			dialTo := net.JoinHostPort(target, "443")
+			var accepts atomic.Int64
+			if ln, err := net.Listen("tcp", net.JoinHostPort(target, "0")); err == nil {
+				if strings.HasPrefix(ln.Addr().String(), "["+target+"]:") {
+					dialTo = ln.Addr().String()
+					go func() {
+						for {
+							c, err := ln.Accept()
+							if err != nil {
+								return
+							}
+							accepts.Add(1)
+							c.Close()
+						}
+					}()
+					t.Cleanup(func() { ln.Close() })
+				} else {
+					ln.Close()
+				}
+			}
+
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Write([]byte("secret"))
+			}))
+			t.Cleanup(srv.Close)
+			tlsCfg := srv.Client().Transport.(*http.Transport).TLSClientConfig
+			f := New(WithRootCAs(tlsCfg), WithTestServer(dialTo, IsPublic))
+			if _, err := f.Get(context.Background(), "https://example.com/.well-known/stellar.toml"); !errors.Is(err, ErrBlocked) {
+				t.Fatalf("dial %s: want ErrBlocked, got %v", dialTo, err)
+			}
+			if n := accepts.Load(); n != 0 {
+				t.Fatalf("%s accepted %d TCP connections, want 0", dialTo, n)
+			}
+
+			// Literal URL forms are refused by checkURL before the transport
+			// is invoked.
+			u := "https://[" + target + "]/.well-known/stellar.toml"
+			if _, err := New().Get(context.Background(), u); !errors.Is(err, ErrBlocked) {
+				t.Fatalf("%s: want ErrBlocked, got %v", u, err)
+			}
+		})
+	}
+}
+
+// TestFetcherRedirectSSRFAndCaps checks every redirect status is re-validated:
+// private IP literals, loopback, plain http, file URLs and loops are refused,
+// the redirect cap is enforced, and errors never carry response bodies.
+func TestFetcherRedirectSSRFAndCaps(t *testing.T) {
+	const sentinel = "LEAK-SENTINEL-stellar-toml-body"
+	statuses := []int{
+		http.StatusMovedPermanently, http.StatusFound,
+		http.StatusTemporaryRedirect, http.StatusPermanentRedirect,
+	}
+
+	var privateHits atomic.Int64
+	privateSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		privateHits.Add(1)
+		w.Write([]byte(sentinel))
+	}))
+	t.Cleanup(privateSrv.Close)
+
+	targets := map[string]string{
+		"private IPv4 literal": "https://10.0.0.1/.well-known/stellar.toml",
+		"loopback IPv4":        "https://127.0.0.1/.well-known/stellar.toml",
+		"loopback IPv6":        "https://[::1]/.well-known/stellar.toml",
+		"metadata mapped":      "https://[::ffff:169.254.169.254]/latest/meta-data/",
+		"local test server":    "https://" + privateSrv.Listener.Addr().String() + "/private",
+		"downgrade to http":    "http://example.com/.well-known/stellar.toml",
+		"file scheme":          "file:///etc/passwd",
+	}
+	for _, code := range statuses {
+		for name, target := range targets {
+			t.Run(fmt.Sprintf("%d/%s", code, name), func(t *testing.T) {
+				f := newServer(t, func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Location", target)
+					w.WriteHeader(code)
+					w.Write([]byte(sentinel))
+				}, loopbackOnly)
+				res, err := f.Get(context.Background(), "https://example.com/.well-known/stellar.toml")
+				if !errors.Is(err, ErrBlocked) {
+					t.Fatalf("want ErrBlocked, got %v", err)
+				}
+				if res.Body != nil || res.Status != 0 || res.FinalURL != "" {
+					t.Fatalf("partial result returned: %+v", res)
+				}
+				if strings.Contains(err.Error(), sentinel) {
+					t.Fatalf("error leaked response body: %v", err)
+				}
+			})
+		}
+	}
+	if n := privateHits.Load(); n != 0 {
+		t.Fatalf("redirect target server was contacted %d times, want 0", n)
+	}
+
+	for _, code := range statuses {
+		t.Run(fmt.Sprintf("%d/allowed same-origin redirect", code), func(t *testing.T) {
+			f := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/final" {
+					w.Write([]byte("ok"))
+					return
+				}
+				http.Redirect(w, r, "https://example.com/final", code)
+			}, loopbackOnly)
+			res, err := f.Get(context.Background(), "https://example.com/start")
+			if err != nil || res.Status != http.StatusOK || string(res.Body) != "ok" {
+				t.Fatalf("got %+v, %v", res, err)
+			}
+		})
+	}
+
+	t.Run("redirect loop", func(t *testing.T) {
+		var hits atomic.Int64
+		f := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			http.Redirect(w, r, "https://example.com/.well-known/stellar.toml", http.StatusFound)
+		}, loopbackOnly)
+		_, err := f.Get(context.Background(), "https://example.com/.well-known/stellar.toml")
+		if !errors.Is(err, ErrBlocked) || !strings.Contains(err.Error(), "too many redirects") {
+			t.Fatalf("want ErrBlocked with too many redirects, got %v", err)
+		}
+		if got := hits.Load(); got != maxRedirects {
+			t.Fatalf("loop made %d requests, want the cap %d", got, maxRedirects)
+		}
+	})
+
+	t.Run("max redirect cap", func(t *testing.T) {
+		var hits atomic.Int64
+		f := newServer(t, func(w http.ResponseWriter, _ *http.Request) {
+			n := hits.Add(1)
+			w.Header().Set("Location", fmt.Sprintf("https://example.com/hop/%d", n))
+			w.WriteHeader(http.StatusFound)
+			w.Write([]byte(sentinel))
+		}, loopbackOnly)
+		_, err := f.Get(context.Background(), "https://example.com/start")
+		if !errors.Is(err, ErrBlocked) || !strings.Contains(err.Error(), "too many redirects") {
+			t.Fatalf("want ErrBlocked with too many redirects, got %v", err)
+		}
+		if got := hits.Load(); got != maxRedirects {
+			t.Fatalf("chain made %d requests, want the cap %d", got, maxRedirects)
+		}
+		if strings.Contains(err.Error(), sentinel) {
+			t.Fatalf("error leaked response body: %v", err)
+		}
+	})
+}
+
+// TestFetcherSizeCapAndSlowlorisTimeout checks an oversized streaming body is
+// cut off near MaxBodyBytes without buffering it, a slow-drip server hits the
+// context deadline, and cancelling a fetch leaves no goroutines behind.
+func TestFetcherSizeCapAndSlowlorisTimeout(t *testing.T) {
+	t.Run("size cap aborts without buffering", func(t *testing.T) {
+		const fullBody = 64 << 20
+		chunk := bytes.Repeat([]byte("a"), 32<<10)
+		var written atomic.Int64
+		handlerDone := make(chan struct{})
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer close(handlerDone)
+			fl := w.(http.Flusher)
+			for written.Load() < fullBody {
+				select {
+				case <-r.Context().Done():
+					return
+				default:
+				}
+				n, err := w.Write(chunk)
+				written.Add(int64(n))
+				fl.Flush()
+				if err != nil {
+					return
+				}
+			}
+		}))
+		t.Cleanup(srv.Close)
+		tlsCfg := srv.Client().Transport.(*http.Transport).TLSClientConfig
+		f := New(WithRootCAs(tlsCfg), WithTestServer(srv.Listener.Addr().String(), loopbackOnly))
+		res, err := f.Get(context.Background(), "https://example.com/.well-known/stellar.toml")
+		if !errors.Is(err, ErrTooLarge) {
+			t.Fatalf("want ErrTooLarge, got %v", err)
+		}
+		if len(res.Body) != 0 {
+			t.Fatalf("partial body returned: %d bytes", len(res.Body))
+		}
+		select {
+		case <-handlerDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("server handler kept sending after the client aborted")
+		}
+		if got := written.Load(); got >= 16<<20 {
+			t.Fatalf("server wrote %d bytes before abort, want a cutoff close to %d", got, MaxBodyBytes)
+		}
+	})
+
+	t.Run("slow drip hits context timeout", func(t *testing.T) {
+		stop := make(chan struct{})
+		handlerDone := make(chan struct{})
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			defer close(handlerDone)
+			fl := w.(http.Flusher)
+			w.WriteHeader(http.StatusOK)
+			fl.Flush()
+			// The handler keeps dribbling until the write fails (the client
+			// closed the connection on timeout) or the subtest cleans up, so
+			// it can never terminate the response cleanly as the deadline
+			// fires.
+			ticker := time.NewTicker(40 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stop:
+					return
+				case <-ticker.C:
+					if _, err := w.Write([]byte(".")); err != nil {
+						return
+					}
+					fl.Flush()
+				}
+			}
+		}))
+		t.Cleanup(func() {
+			close(stop)
+			srv.Close()
+		})
+		tlsCfg := srv.Client().Transport.(*http.Transport).TLSClientConfig
+		f := New(WithRootCAs(tlsCfg), WithTestServer(srv.Listener.Addr().String(), loopbackOnly))
+		ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		res, err := f.Get(ctx, "https://example.com/.well-known/stellar.toml")
+		elapsed := time.Since(start)
+		if err == nil {
+			t.Fatalf("slow-drip server returned %+v, want a timeout", res)
+		}
+		var ne net.Error
+		if !errors.Is(err, context.DeadlineExceeded) && !(errors.As(err, &ne) && ne.Timeout()) {
+			t.Fatalf("want a timeout error, got %v", err)
+		}
+		if elapsed > 3*time.Second {
+			t.Fatalf("timeout took %v, want about 250ms", elapsed)
+		}
+		select {
+		case <-handlerDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("server handler did not stop after the timeout")
+		}
+	})
+
+	t.Run("no goroutine leak after cancellation", func(t *testing.T) {
+		baseline := runtime.NumGoroutine()
+		handlerDone := make(chan struct{})
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer close(handlerDone)
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+		}))
+		tlsCfg := srv.Client().Transport.(*http.Transport).TLSClientConfig
+		f := New(WithRootCAs(tlsCfg), WithTestServer(srv.Listener.Addr().String(), loopbackOnly))
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() {
+			time.Sleep(50 * time.Millisecond)
+			cancel()
+		}()
+		if _, err := f.Get(ctx, "https://example.com/.well-known/stellar.toml"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("want context.Canceled, got %v", err)
+		}
+		select {
+		case <-handlerDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("server handler still running after cancellation")
+		}
+		srv.Close()
+		f.client.CloseIdleConnections()
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			runtime.GC()
+			if n := runtime.NumGoroutine(); n <= baseline {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("goroutines: baseline %d, after cancellation %d", baseline, runtime.NumGoroutine())
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	})
 }
